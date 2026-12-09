@@ -1,0 +1,10 @@
+[package]
+name = "wsi-netsim"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rand.workspace = true
+tokio.workspace = true
+tracing.workspace = true

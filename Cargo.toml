@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/netsim",
+    "crates/browser",
+    "crates/app",
+    "crates/gui",
+    "tools/echo-server",
+    "tests/e2e",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+wsi-core = { path = "crates/core" }
+wsi-netsim = { path = "crates/netsim" }
+wsi-browser = { path = "crates/browser" }
+ws-inspector = { path = "crates/app" }
+wsi-gui = { path = "crates/gui" }
+wsi-echo = { path = "tools/echo-server" }
+
+anyhow = "1"
+base64 = "0.22"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+egui_extras = "0.38"
+egui_kittest = "0.38"
+clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+rand = "0.9"
+ratatui = "0.30"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-tungstenite = "0.29"
+tracing = "0.1"

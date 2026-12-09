@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>WebSocket RTT test page</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 16px; background: #111; color: #ddd; }
+  table { border-collapse: collapse; margin-bottom: 12px; }
+  td { padding: 3px 12px; border-bottom: 1px solid #333; }
+  td:first-child { color: #999; }
+  #log { font: 12px ui-monospace, monospace; white-space: pre; max-height: 260px; overflow: auto; background: #000; padding: 8px; }
+  iframe { width: 100%; height: 360px; border: 1px solid #444; margin-top: 12px; }
+</style>
+</head>
+<body>
+<h3 id="title">WebSocket RTT test page</h3>
+<table id="stats"></table>
+<p>
+  <button id="reconnect">Reconnect now</button>
+  <button id="newtab">Open in new tab</button>
+</p>
+<div id="log"></div>
+<script>
+// Query parameters: ws (socket URL, default same origin /ws), interval (ms between pings),
+// pad (extra characters per ping), label (shown in the title), iframe (URL to embed).
+(() => {
+  const q = new URLSearchParams(location.search);
+  const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const url = q.get('ws') || `${scheme}//${location.host}/ws`;
+  const interval = Number(q.get('interval') || 1000);
+  const pad = 'x'.repeat(Number(q.get('pad') || 0));
+  const label = q.get('label') || 'page';
+  const LOST_AFTER_MS = 5000;
+
+  const stats = {
+    url, label, state: 'connecting', opens: 0, closes: 0, sent: 0, received: 0,
+    lost: 0, outOfOrder: 0, duplicates: 0, badMessages: 0,
+    lastRtt: null, maxRtt: 0, recent: [], lastTag: null,
+  };
+  Object.defineProperty(stats, 'avgRtt', {
+    enumerable: true,
+    get() { return this.recent.length ? this.recent.reduce((a, b) => a + b, 0) / this.recent.length : null; },
+  });
+  window.stats = stats;
+
+  let ws = null;
+  let timer = null;
+  let seq = 0;
+  let maxSeen = 0;
+  const pending = new Map();
+  const seen = new Set();
+  const logEl = document.getElementById('log');
+
+  function log(line) {
+    const t = new Date().toISOString().slice(11, 23);
+    logEl.textContent = `${t} ${line}\n${logEl.textContent.slice(0, 8000)}`;
+  }
+
+  function render() {
+    document.getElementById('title').textContent = `WebSocket RTT test page (${label})`;
+    const rows = [
+      ['Socket URL', url],
+      ['State', stats.state],
+      ['Opens / closes', `${stats.opens} / ${stats.closes}`],
+      ['Sent / received', `${stats.sent} / ${stats.received}`],
+      ['Last RTT (ms)', stats.lastRtt ?? '-'],
+      ['Average RTT, last 10 (ms)', stats.avgRtt === null ? '-' : stats.avgRtt.toFixed(1)],
+      ['Max RTT (ms)', stats.maxRtt],
+      [`Lost (no echo within ${LOST_AFTER_MS / 1000} s)`, stats.lost],
+      ['Out of order', stats.outOfOrder],
+      ['Duplicates', stats.duplicates],
+      ['Unparseable', stats.badMessages],
+      ['Last tag', stats.lastTag ?? '-'],
+    ];
+    const table = document.getElementById('stats');
+    table.replaceChildren(...rows.map(([k, v]) => {
+      const tr = document.createElement('tr');
+      for (const cell of [k, v]) {
+        const td = document.createElement('td');
+        td.textContent = String(cell);
+        tr.append(td);
+      }
+      return tr;
+    }));
+  }
+
+  function sendPing() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    seq += 1;
+    pending.set(seq, performance.now());
+    ws.send(JSON.stringify({ seq, t: Date.now(), tag: 'ping', pad }));
+    stats.sent += 1;
+  }
+
+  function onMessage(event) {
+    let msg;
+    try { msg = JSON.parse(event.data); } catch (_) { stats.badMessages += 1; return; }
+    if (typeof msg.seq !== 'number') { stats.badMessages += 1; return; }
+    stats.lastTag = msg.tag ?? null;
+    if (seen.has(msg.seq)) {
+      stats.duplicates += 1;
+      log(`duplicate #${msg.seq}`);
+      return;
+    }
+    seen.add(msg.seq);
+    stats.received += 1;
+    if (msg.seq < maxSeen) {
+      stats.outOfOrder += 1;
+      log(`out of order: #${msg.seq} after #${maxSeen}`);
+    }
+    maxSeen = Math.max(maxSeen, msg.seq);
+    const sentAt = pending.get(msg.seq);
+    pending.delete(msg.seq);
+    if (sentAt === undefined) return;
+    const rtt = Math.round(performance.now() - sentAt);
+    stats.lastRtt = rtt;
+    stats.maxRtt = Math.max(stats.maxRtt, rtt);
+    stats.recent.push(rtt);
+    if (stats.recent.length > 10) stats.recent.shift();
+  }
+
+  function checkLost() {
+    const now = performance.now();
+    for (const [s, sentAt] of pending) {
+      if (now - sentAt > LOST_AFTER_MS) {
+        pending.delete(s);
+        stats.lost += 1;
+        log(`lost #${s}`);
+      }
+    }
+    if (seen.size > 5000) {
+      for (const s of seen) if (s < maxSeen - 2000) seen.delete(s);
+    }
+  }
+
+  function connect() {
+    stats.state = 'connecting';
+    const socket = new WebSocket(url);
+    ws = socket;
+    socket.onopen = () => {
+      stats.opens += 1;
+      stats.state = 'open';
+      log('open');
+      clearInterval(timer);
+      timer = setInterval(sendPing, interval);
+      sendPing();
+    };
+    socket.onmessage = onMessage;
+    socket.onerror = () => log('error');
+    socket.onclose = (event) => {
+      if (socket !== ws) return;
+      stats.closes += 1;
+      stats.state = 'closed';
+      clearInterval(timer);
+      log(`closed (code ${event.code}); reconnecting in 1 s`);
+      setTimeout(connect, 1000);
+    };
+  }
+
+  document.getElementById('reconnect').onclick = () => ws && ws.close();
+  document.getElementById('newtab').onclick = () => window.open(location.href, '_blank');
+  const iframe = q.get('iframe');
+  if (iframe) {
+    const frame = document.createElement('iframe');
+    frame.src = iframe;
+    document.body.append(frame);
+  }
+  setInterval(() => { checkLost(); render(); }, 250);
+  render();
+  connect();
+})();
+</script>
+</body>
+</html>
