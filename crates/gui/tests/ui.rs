@@ -254,3 +254,220 @@ fn empty_log_shows_how_to_start() {
     h.get_by_label("Open the browser to start capturing.");
     h.state_mut().shutdown();
 }
+
+fn proto_fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../proto/tests/fixtures")
+        .join(name)
+}
+
+fn binary(gui: &mut Gui, dir: Direction, base64: &str) {
+    gui.apply(Event::Frame {
+        request_id: "1".into(),
+        dir,
+        opcode: 2,
+        payload: base64.into(),
+    });
+}
+
+#[test]
+fn binary_frames_decode_with_loaded_schemas() {
+    let rt = Runtime::new().unwrap();
+    let mut h = harness(&rt);
+    for f in ["opcode.proto", "game.proto"] {
+        h.state_mut().load_proto_path(&proto_fixture(f));
+    }
+    assert!(h.state().proto().schemas.problems().is_empty());
+    open_socket(h.state_mut(), "1", "ws://h/ws");
+    // Opcode 1001 + LoginRequest { username: "ab" }.
+    binary(h.state_mut(), Direction::Up, "AAAD6QoCYWI=");
+    // ChatMessage { sender_id: 42, text: "zz" }, no opcode: stays raw without a rule.
+    binary(h.state_mut(), Direction::Down, "CCoSAnp6");
+    h.run();
+    h.get_by_label_contains("[#1001 LoginRequest] {\"username\":\"ab\"}");
+
+    h.get_by_label("Wire").click();
+    h.run();
+    h.get_by_label("Hex").click();
+    h.run();
+
+    h.get_by_label("Decoders").click();
+    h.run();
+    h.get_by_label_contains("message type(s)");
+    h.get_by_role_and_label(Role::TextInput, "Field").focus();
+    h.get_by_role_and_label(Role::TextInput, "Field")
+        .type_text("1");
+    h.get_by_role_and_label(Role::TextInput, "Value").focus();
+    h.get_by_role_and_label(Role::TextInput, "Value")
+        .type_text("42");
+    h.get_by_role_and_label(Role::TextInput, "Type").focus();
+    h.get_by_role_and_label(Role::TextInput, "Type")
+        .type_text("game.Player");
+    h.run();
+    h.get_by_label("Add rule").scroll_to_me();
+    h.run();
+    h.get_by_label("Add rule").click();
+    h.run();
+    assert_eq!(h.state().proto().rules().len(), 1);
+
+    h.get_by_label("Enable auto-decode rules").scroll_to_me();
+    h.run();
+    h.get_by_label("Enable auto-decode rules").click();
+    h.run();
+    assert!(!h.state().proto().settings.rules_enabled);
+    h.state_mut().shutdown();
+}
+
+const SHARED_OPCODE_A: &str = r#"syntax = "proto3"; package a;
+enum Op { OP_UNSPEC = 0;
+  // opcode: 1002
+  // request: Ping
+  OP_PING = 1002; }
+message Ping { string who = 1; }"#;
+const SHARED_OPCODE_B: &str = r#"syntax = "proto3"; package b;
+enum Op { OP_UNSPEC = 0;
+  // opcode: 1002
+  // request: Join
+  OP_JOIN = 1002; }
+message Join { int32 room = 1; }"#;
+
+#[test]
+fn two_sockets_decode_the_same_opcode_with_their_own_profile() {
+    use wsi_proto::{Binding, Match};
+    let rt = Runtime::new().unwrap();
+    let mut h = harness(&rt);
+    let registry = h.state_mut().decoders_mut();
+    let lobby = registry.add_profile("Lobby");
+    let game = registry.add_profile("Game");
+    for (id, name, source) in [
+        (lobby, "a.proto", SHARED_OPCODE_A),
+        (game, "b.proto", SHARED_OPCODE_B),
+    ] {
+        registry
+            .profile_mut(id)
+            .unwrap()
+            .session
+            .schemas
+            .add_sources([(name, source)]);
+    }
+    registry.set_bindings(vec![
+        Binding {
+            matcher: Match::UrlContains("/lobby".into()),
+            direction: None,
+            profile: lobby,
+        },
+        Binding {
+            matcher: Match::UrlContains("/game".into()),
+            direction: None,
+            profile: game,
+        },
+    ]);
+    open_socket(h.state_mut(), "1", "ws://h/lobby");
+    open_socket(h.state_mut(), "2", "ws://h/game");
+    for (id, payload) in [("1", "AAAD6goBYQ=="), ("2", "AAAD6ggF")] {
+        h.state_mut().apply(Event::Frame {
+            request_id: id.into(),
+            dir: Direction::Up,
+            opcode: 2,
+            payload: payload.into(),
+        });
+    }
+    h.run();
+    h.get_by_label_contains("[#1002 Ping] {\"who\":\"a\"}");
+    h.get_by_label_contains("[#1002 Join] {\"room\":5}");
+    h.state_mut().shutdown();
+}
+
+#[test]
+fn decoders_tab_adds_a_profile_and_a_binding() {
+    use wsi_proto::Match;
+    let rt = Runtime::new().unwrap();
+    let mut h = harness(&rt);
+    h.get_by_label("Decoders").click();
+    h.run();
+    h.get_by_label("Add profile").click();
+    h.run();
+    assert_eq!(h.state().decoders().profiles().len(), 2);
+    let new_id = h.state().decoders().profiles()[1].id;
+
+    h.get_by_role_and_label(Role::TextInput, "Bind pattern").focus();
+    h.get_by_role_and_label(Role::TextInput, "Bind pattern")
+        .type_text("/game");
+    h.run();
+    h.get_by_label("Add binding").click();
+    h.run();
+    let bindings = h.state().decoders().bindings();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].matcher, Match::UrlContains("/game".into()));
+    assert_eq!(bindings[0].profile, new_id);
+
+    h.get_by_label("Delete profile").click();
+    h.run();
+    assert_eq!(h.state().decoders().profiles().len(), 1);
+    assert!(h.state().decoders().bindings().is_empty());
+    h.state_mut().shutdown();
+}
+
+#[test]
+fn a_socket_can_pick_its_decoder_and_bind_its_url() {
+    use wsi_proto::Match;
+    let rt = Runtime::new().unwrap();
+    let mut h = harness(&rt);
+    h.state_mut()
+        .load_proto_path(&proto_fixture("opcode.proto"));
+    open_socket(h.state_mut(), "1", "ws://h/ws");
+    // Opcode 1001 + LoginRequest { username: "ab" }.
+    binary(h.state_mut(), Direction::Up, "AAAD6QoCYWI=");
+    h.run();
+    h.get_by_label_contains("[#1001 LoginRequest]");
+
+    h.get_by_role_and_label(Role::ComboBox, "Decode with").click();
+    h.run();
+    h.get_by_label("Nothing").click();
+    h.run();
+    assert!(h.query_by_label_contains("[#1001 LoginRequest]").is_none());
+    assert!(h.query_all_by_label_contains("decoding off").count() >= 1);
+
+    h.get_by_role_and_label(Role::ComboBox, "Decode with").click();
+    h.run();
+    h.get_by_label("Auto").click();
+    h.run();
+    h.get_by_label_contains("[#1001 LoginRequest]");
+
+    h.get_by_label("Bind this URL to").click();
+    h.run();
+    h.get_by_label("Default").click();
+    h.run();
+    let bindings = h.state().decoders().bindings();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].matcher, Match::UrlContains("ws://h/ws".into()));
+    h.get_by_label_contains("decode: Default");
+    h.state_mut().shutdown();
+}
+
+#[test]
+fn profiles_and_bindings_survive_a_restart() {
+    let dir = std::env::temp_dir().join(format!("wsi-gui-persist-{}", std::process::id()));
+    let path = dir.join("proto.json");
+    let rt = Runtime::new().unwrap();
+    let mut h = harness(&rt);
+    h.state_mut().load_proto_config(path.clone());
+    h.get_by_label("Decoders").click();
+    h.run();
+    h.get_by_label("Add profile").click();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Bind pattern").focus();
+    h.get_by_role_and_label(Role::TextInput, "Bind pattern")
+        .type_text("/game");
+    h.run();
+    h.get_by_label("Add binding").click();
+    h.run();
+    h.state_mut().shutdown();
+
+    let mut again = harness(&rt);
+    again.state_mut().load_proto_config(path);
+    assert_eq!(again.state().decoders().profiles().len(), 2);
+    assert_eq!(again.state().decoders().bindings().len(), 1);
+    again.state_mut().shutdown();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

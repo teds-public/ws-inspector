@@ -21,15 +21,30 @@ This opens the desktop window. Click **Open browser** (or pass `--open`), then t
 - **Network:** delay, jitter, bandwidth and loss sliders per direction, presets, host filter, stall and cut. Changes apply at once to open connections.
 - **Message rules:** add a rule, edit it in the form below the list, and save. Ticking a rule's box turns it on or off immediately.
 
-`run.bat demo` also starts the echo server and opens its test page. `run.bat tui` starts the terminal UI instead (`cargo run --release -p ws-inspector -- --open`), where `q` quits:
+`run.bat demo` also starts the echo server and opens its test page.
 
-| Tab | Keys |
-|---|---|
-| 1 Traffic | `←/→` connection, `↑/↓` message, `/` text filter, `d` direction, `End` follow, `C` clear, `E` export JSON |
-| 2 Network | `↑/↓` field, `←/→` adjust (Shift ×10), `Space` on/off, `Enter` host filter, `p` preset, `r` reset, `s` stall, `x` cut |
-| 3 Rules | `a` add, `Enter` edit, `Space` on/off, `x` delete; in the form `s` saves, `Esc` cancels |
+## Protobuf
 
-`o` opens the browser again if you closed it.
+Binary frames can be decoded with your `.proto` files, as in Proto Inspector. Load a file or a whole folder in the **Decoders** tab, or pass `--proto <file or folder>` (repeatable). A folder keeps each file's path relative to it for imports; `google/protobuf/*` is built in; `.meta`, `.json`, `.txt` and dotfiles are skipped.
+
+### Several protocols on one page
+
+A page can open several sockets that use different `.proto` files. Each **profile** in the Decoders tab has its own schemas, frame prefix and auto-decode rules, so two sockets can reuse the same opcode or message name for different types. `--proto NAME=PATH` loads into the profile called NAME and creates it if missing (`--proto PATH` loads into the selected profile).
+
+A socket uses, in this order:
+
+1. The profile picked for it in the message detail (**Decode with**: Auto, a profile, or Nothing). It lasts until the socket closes.
+2. The first **binding** that matches it. A binding matches the URL (contains) or the `Sec-WebSocket-Protocol` value, for both directions, and bindings are tried top to bottom. **Bind this URL to** in the message detail adds one for that URL.
+3. **Auto-detect**: among profiles with *Use in auto-detect* on, the only one whose rule or declared opcode decodes the frame. It is remembered for that socket until a profile or binding changes. If several profiles decode the frame, none is chosen and the detail says which ones matched.
+4. Otherwise the frame stays undecoded; the Wire and Hex views still work.
+
+The socket list shows `decode: <profile>` for each socket that has one. Nothing is guessed from the wire format alone.
+
+- The detail pane has **Decoded** (lossless JSON: unsafe 64-bit integers as `{"$number": "…"}`, bytes as `{"$bytes": …}`, enums as `{"$enum": …}`), **Wire** (field numbers and wire types, no schema needed) and **Hex** views.
+- Precedence: an enabled **auto-decode rule** (top-level varint field = value → type), then the **opcode** the schema declares.
+- **Frame prefix** (radio buttons in the Decoders tab, per profile): *Detect* (below), *Always skip 4 bytes*, or *None*.
+- **Opcode prefix:** with *Detect*, a frame whose first 4 bytes (big-endian) are an opcode declared in an enum value comment (`// opcode: 1002`, `// request: X`, `// response: Y`) and whose rest parses is decoded as the request type when sent and the response type when received.
+- Auto-decode rules import and export as JSON in the same format as Proto Inspector; *Remove all rules* clears the list. Profiles, bindings, schema paths, settings and rules are saved in `%LOCALAPPDATA%\ws-inspector\proto.json`. An older single-profile file opens as one profile named Default; once saved, the new format does not open in older builds. *Export JSON* adds a `protobuf` object to each binary frame, decoded with the profile of that frame's socket: `profile`, `resolution` (`bound`, `auto`, `ambiguous`, `none`), `status`, `type`, `source`, `opcode` and `json` or `error`.
 
 The host filter takes `host` or `host:port` (a host also matches its subdomains), comma-separated. Leave it empty to target every connection. Stall and cut apply to targeted connections even while impairment is off.
 
@@ -43,13 +58,42 @@ cargo run --release -p wsi-echo
 
 This serves the RTT test page on `http://localhost:8080/` and `https://localhost:8443/`. The HTTPS certificate is self-signed, so accept the warning once in the tool's browser. The page pings every second and shows RTT, lost, out-of-order and duplicate counts, and reconnects on its own. Query options: `interval`, `pad`, `label`, `ws`, `iframe`.
 
+## Scripts
+
+| Script | What it does |
+|---|---|
+| `run.bat` | Opens the window; builds first only if a binary is missing. `run.bat demo` also starts the echo server. |
+| `build.bat` | Release build into `target
+elease`; `build.bat test` also runs the tests. |
+| `release.bat` | Portable build into `dist\` (C runtime linked in): `ws-inspector.exe` only. Copy it to any Windows PC with Chrome or Edge and open it. `dist\` is git-ignored. |
+
+## Project structure
+
+```
+ws-inspector/
+|- Cargo.toml            workspace and shared dependency versions
+|- run.bat build.bat release.bat
+|- crates/
+|  |- core/              capture model: Store (log, connections), message-fault rules
+|  |- netsim/            local HTTP proxy that delays, throttles, drops, stalls and cuts bytes
+|  |- browser/           launches Chrome/Edge, CDP capture, injected WebSocket wrapper (inject.js)
+|  |- proto/             protobuf decoding: profiles and bindings (registry), .proto loading, wire view, opcode prefix, auto-decode rules, JSON
+|  `- gui/               egui desktop app (binary ws-inspector); proto_ui.rs is the Decoders tab
+|- tools/
+|  |- echo-server/       test server: RTT page over HTTP(S) and a WebSocket echo
+|  `- test-page/         the RTT test page (embedded into echo-server)
+|- tests/e2e/            end-to-end tests against a real headless Chrome or Edge
+```
+
+Dependencies point one way: `gui` uses `browser`, `netsim`, `proto` and `core`; `browser` uses `core`; `netsim` and `proto` stand alone.
+
 ## Tests
 
 ```powershell
 cargo test --workspace -- --test-threads=1
 ```
 
-`tests/e2e` runs one test per verification step of the plan against a real headless Chrome or Edge. It skips when neither is installed. Run single-threaded, because several tests measure latency.
+`tests/e2e` runs one test per verification step of the plan, plus the window flow, against a real headless Chrome or Edge. It skips when neither is installed. Run single-threaded, because several tests measure latency.
 
 ## Limits
 

@@ -1,4 +1,4 @@
-//! Desktop window for ws-inspector: same capture, proxy and rules as the terminal UI.
+//! Desktop window for ws-inspector: capture, proxy, rules and protobuf decoding in one egui app.
 
 use std::fs::File;
 use std::io::BufWriter;
@@ -23,6 +23,10 @@ use wsi_core::{
 };
 use wsi_netsim::{DirParams, NetConfig, NetControl, PRESETS, Proxy, TunnelSnapshot};
 
+mod proto_ui;
+
+pub use proto_ui::DetailView;
+
 const MAX_DELAY_MS: u64 = 5_000;
 const MAX_JITTER_MS: u64 = 2_000;
 const MAX_LOSS_PCT: f64 = 50.0;
@@ -44,6 +48,7 @@ pub enum Tab {
     Traffic,
     Network,
     Rules,
+    Protobuf,
 }
 
 enum BrowserState {
@@ -58,7 +63,6 @@ pub struct Gui {
     net: Arc<NetControl>,
     proxy: Proxy,
     launch_opts: LaunchOptions,
-    pub start_url: String,
     browser: BrowserState,
     events_tx: mpsc::UnboundedSender<Event>,
     events_rx: mpsc::UnboundedReceiver<Event>,
@@ -79,6 +83,7 @@ pub struct Gui {
     status: String,
     started_ms: f64,
     export_dir: PathBuf,
+    proto: proto_ui::ProtoUi,
 }
 
 impl Gui {
@@ -92,7 +97,6 @@ impl Gui {
             rt,
             net,
             proxy,
-            start_url: launch_opts.start_url.clone(),
             launch_opts,
             browser: BrowserState::Stopped,
             events_tx,
@@ -113,6 +117,7 @@ impl Gui {
             status: "Click \"Open browser\", then browse in the window that opens.".into(),
             started_ms: now_ms(),
             export_dir,
+            proto: proto_ui::ProtoUi::default(),
         })
     }
 
@@ -179,13 +184,7 @@ impl Gui {
         ) {
             return;
         }
-        let mut opts = self.launch_opts.clone();
-        let url = self.start_url.trim();
-        opts.start_url = if url.is_empty() {
-            "about:blank".into()
-        } else {
-            url.into()
-        };
+        let opts = self.launch_opts.clone();
         let (done, result) = oneshot::channel();
         let events = self.events_tx.clone();
         let rules = self.rules.clone();
@@ -224,12 +223,18 @@ impl Gui {
                             .color(FAULT_COLOR),
                     );
                 }
+                ui.selectable_value(&mut self.tab, Tab::Protobuf, "Decoders");
+                let types = self.proto.edited().schemas.types().len();
+                if types > 0 {
+                    ui.label(RichText::new(format!("{types} types")).small().weak());
+                }
             });
             ui.separator();
             match self.tab {
                 Tab::Traffic => self.traffic(ui),
                 Tab::Network => self.network(ui),
                 Tab::Rules => self.rules_tab(ui),
+                Tab::Protobuf => self.protobuf_tab(ui),
             }
         });
         // Capture events arrive on a channel; poll for them a few times a second.
@@ -277,23 +282,12 @@ impl Gui {
                 self.browser,
                 BrowserState::Stopped | BrowserState::Failed(_)
             );
-            let label = ui.label("Start URL");
-            let url = ui
-                .add_enabled(
-                    idle,
-                    TextEdit::singleline(&mut self.start_url)
-                        .hint_text("about:blank")
-                        .desired_width(280.0),
-                )
-                .labelled_by(label.id);
-            let enter = url.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui
                 .add_enabled(idle, egui::Button::new("Open browser"))
                 .on_hover_text(
                     "Starts a separate Chrome or Edge window whose WebSockets are captured",
                 )
                 .clicked()
-                || (idle && enter)
             {
                 let ctx = ui.ctx().clone();
                 self.open_browser(&ctx);
@@ -431,6 +425,9 @@ impl Gui {
                     ui.horizontal(|ui| {
                         ui.add_space(6.0);
                         ui.label(RichText::new(state).color(color).small());
+                        if let Some(decoder) = self.proto.socket_decoder(c) {
+                            ui.label(RichText::new(decoder).small().color(UP_COLOR));
+                        }
                         ui.label(
                             RichText::new(format!(
                                 "{} messages · opened at {} s",
@@ -543,6 +540,8 @@ impl Gui {
         }
         let mut clicked = None;
         let store = &self.store;
+        let proto = &mut self.proto;
+        let evicted = store.evicted() as u64;
         let started = self.started_ms;
         TableBuilder::new(ui)
             .id_salt("messages")
@@ -565,7 +564,11 @@ impl Gui {
                     let index = visible[row.index()];
                     let entry = &store.entries()[index];
                     row.set_selected(selected == Some(index));
-                    let cells = entry_cells(entry);
+                    let mut cells = entry_cells(entry);
+                    let conn = entry.conn.and_then(|c| store.connections().get(c));
+                    if let Some(text) = proto.row_text(evicted + index as u64, entry, conn) {
+                        cells.content = RichText::new(text).monospace();
+                    }
                     row.col(|ui| {
                         ui.label(format!("{:.3}", (entry.at - started) / 1000.0));
                     });
@@ -599,11 +602,7 @@ impl Gui {
                 ui.label(if done { text.color(DOWN_COLOR) } else { text });
             };
             let running = matches!(self.browser, BrowserState::Running(_));
-            step(
-                ui,
-                running,
-                "1. Open the browser (button above, or press Enter in the Start URL box).",
-            );
+            step(ui, running, "1. Open the browser (button above).");
             step(
                 ui,
                 false,
@@ -633,7 +632,17 @@ impl Gui {
             .map(|c| c.url.clone())
             .unwrap_or_default();
         let dir = entry.dir();
-        let (body, formatted) = detail_text(entry);
+        let binary = proto_ui::binary_frame(entry);
+        let conn_key = proto_ui::ConnKey::new(
+            entry.conn,
+            entry.conn.and_then(|c| self.store.connections().get(c)),
+        );
+        let (body, formatted) = if binary.is_some() {
+            (String::new(), false)
+        } else {
+            detail_text(entry)
+        };
+        let raw_text = entry.text().to_string();
         let mut copy = false;
         let mut make_rule = false;
         ui.horizontal(|ui| {
@@ -659,8 +668,15 @@ impl Gui {
         if !url.is_empty() {
             ui.add(egui::Label::new(RichText::new(&url).small().weak()).truncate());
         }
+        let is_binary = binary.is_some();
+        let body = match binary {
+            Some((bytes, dir)) => self.proto_detail(ui, &bytes, dir, &conn_key),
+            None => body,
+        };
         if copy {
-            ui.ctx().copy_text(entry.text().to_string());
+            // A binary frame copies what is shown (decoded JSON, wire or hex), not base64.
+            let text = if is_binary { body.clone() } else { raw_text };
+            ui.ctx().copy_text(text);
             self.status = "Message copied to the clipboard.".into();
         }
         egui::ScrollArea::vertical()
@@ -1160,8 +1176,9 @@ impl Gui {
         let written = File::create(&path)
             .map_err(anyhow::Error::from)
             .and_then(|f| {
-                serde_json::to_writer_pretty(BufWriter::new(f), &self.store.export())
-                    .map_err(anyhow::Error::from)
+                let mut doc = self.store.export();
+                wsi_proto::registry::annotate_export(&mut doc, &mut self.proto.registry);
+                serde_json::to_writer_pretty(BufWriter::new(f), &doc).map_err(anyhow::Error::from)
             });
         self.status = match written {
             Ok(()) => format!(
@@ -1427,18 +1444,20 @@ fn hex_dump(bytes: &[u8]) -> String {
         .collect()
 }
 
+fn hex_detail(bytes: &[u8]) -> String {
+    let mut text = hex_dump(&bytes[..bytes.len().min(DETAIL_HEX_LIMIT)]);
+    if bytes.len() > DETAIL_HEX_LIMIT {
+        text.push_str(&format!("… {} more bytes", bytes.len() - DETAIL_HEX_LIMIT));
+    }
+    text
+}
+
 fn detail_text(e: &LogEntry) -> (String, bool) {
     match &e.kind {
         EntryKind::Frame {
             opcode, payload, ..
         } if *opcode == OPCODE_BINARY => match BASE64.decode(payload) {
-            Ok(bytes) => {
-                let mut text = hex_dump(&bytes[..bytes.len().min(DETAIL_HEX_LIMIT)]);
-                if bytes.len() > DETAIL_HEX_LIMIT {
-                    text.push_str(&format!("… {} more bytes", bytes.len() - DETAIL_HEX_LIMIT));
-                }
-                (text, false)
-            }
+            Ok(bytes) => (hex_detail(&bytes), false),
             Err(e) => (format!("invalid base64: {e}"), false),
         },
         EntryKind::Fault {

@@ -26,8 +26,7 @@ if errorlevel 1 (
     goto :pause
 )
 echo Built:
-echo   "%~dp0target\release\ws-inspector-gui.exe"   (desktop window)
-echo   "%~dp0target\release\ws-inspector.exe"       (terminal UI)
+echo   "%~dp0target\release\ws-inspector.exe"   (desktop window)
 echo   "%~dp0target\release\echo-server.exe"
 if /i not "%~1"=="test" goto :pause
 
