@@ -6,6 +6,8 @@ Opens a dedicated Chrome or Edge window, captures every WebSocket (`ws://` and `
 - **Bad network:** a local HTTP proxy that tunnels encrypted bytes without decrypting them. It adds per-direction delay, jitter, bandwidth limits and TCP-style loss (a retransmission-sized delay, so later bytes wait too). It can also stall or cut connections. Byte order is never changed.
 - **Message faults:** a script injected before page scripts wraps `WebSocket`. It can drop, delay, duplicate or rewrite messages per rule, and rules change live.
 
+![Traffic tab capturing the echo server's test page](docs/images/traffic.png)
+
 ## Run
 
 Double-click `run.bat`, or:
@@ -23,9 +25,15 @@ This opens the desktop window. Click **Open browser** (or pass `--open`), then t
 
 `run.bat demo` also starts the echo server and opens its test page.
 
+| Network: the 3G preset aimed at one host | Message rules: drop 20 % of upload frames |
+|---|---|
+| ![Network tab](docs/images/network.png) | ![Message rules tab](docs/images/rules.png) |
+
 ## Protobuf
 
 Binary frames can be decoded with your `.proto` files, as in Proto Inspector. Load a file or a whole folder in the **Decoders** tab, or pass `--proto <file or folder>` (repeatable). A folder keeps each file's path relative to it for imports; `google/protobuf/*` is built in; `.meta`, `.json`, `.txt` and dotfiles are skipped.
+
+![Opcode-prefixed LoginRequest frames decoded with a .proto file](docs/images/protobuf.png)
 
 ### Several protocols on one page
 
@@ -63,8 +71,7 @@ This serves the RTT test page on `http://localhost:8080/` and `https://localhost
 | Script | What it does |
 |---|---|
 | `run.bat` | Opens the window; builds first only if a binary is missing. `run.bat demo` also starts the echo server. |
-| `build.bat` | Release build into `target
-elease`; `build.bat test` also runs the tests. |
+| `build.bat` | Release build into `target\release`; `build.bat test` also runs the tests. |
 | `release.bat` | Portable build into `dist\` (C runtime linked in): `ws-inspector.exe` only. Copy it to any Windows PC with Chrome or Edge and open it. `dist\` is git-ignored. |
 
 ## Project structure
@@ -83,6 +90,7 @@ ws-inspector/
 |  |- echo-server/       test server: RTT page over HTTP(S) and a WebSocket echo
 |  `- test-page/         the RTT test page (embedded into echo-server)
 |- tests/e2e/            end-to-end tests against a real headless Chrome or Edge
+|- docs/images/          screenshots used in this README
 ```
 
 Dependencies point one way: `gui` uses `browser`, `netsim`, `proto` and `core`; `browser` uses `core`; `netsim` and `proto` stand alone.
