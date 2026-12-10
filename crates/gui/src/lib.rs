@@ -1,5 +1,6 @@
 //! Desktop window for ws-inspector: capture, proxy, rules and protobuf decoding in one egui app.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::BufWriter;
 use std::net::SocketAddr;
@@ -24,8 +25,10 @@ use wsi_core::{
 use wsi_netsim::{DirParams, NetConfig, NetControl, PRESETS, Proxy, TunnelSnapshot};
 
 mod proto_ui;
+mod theme;
 
 pub use proto_ui::DetailView;
+pub use theme::apply as apply_theme;
 
 const MAX_DELAY_MS: u64 = 5_000;
 const MAX_JITTER_MS: u64 = 2_000;
@@ -38,10 +41,10 @@ const DETAIL_TEXT_LIMIT: usize = 64 * 1024;
 const DETAIL_HEX_LIMIT: usize = 4 * 1024;
 const ROW_HEIGHT: f32 = 20.0;
 
-const UP_COLOR: Color32 = Color32::from_rgb(90, 170, 255);
-const DOWN_COLOR: Color32 = Color32::from_rgb(110, 200, 120);
-const FAULT_COLOR: Color32 = Color32::from_rgb(240, 190, 60);
-const ERROR_COLOR: Color32 = Color32::from_rgb(240, 90, 90);
+const UP_COLOR: Color32 = Color32::from_rgb(110, 160, 255);
+const DOWN_COLOR: Color32 = Color32::from_rgb(90, 205, 140);
+const FAULT_COLOR: Color32 = Color32::from_rgb(242, 185, 80);
+const ERROR_COLOR: Color32 = Color32::from_rgb(240, 100, 105);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -77,6 +80,9 @@ pub struct Gui {
     dir: Option<Direction>,
     filter: String,
     follow: bool,
+    keep_closed: bool,
+    /// Closed sockets cleared from the list; they reappear only if they reopen.
+    cleared: HashSet<usize>,
     selected_entry: Option<usize>,
     stall_secs: u64,
     hosts_text: String,
@@ -111,6 +117,8 @@ impl Gui {
             dir: None,
             filter: String::new(),
             follow: true,
+            keep_closed: false,
+            cleared: HashSet::new(),
             selected_entry: None,
             stall_secs: 5,
             hosts_text: String::new(),
@@ -201,42 +209,52 @@ impl Gui {
 
     pub fn show(&mut self, ui: &mut Ui) {
         self.poll();
-        egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
-        egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui));
+        egui::Panel::top("toolbar")
+            .frame(theme::bar_frame(egui::Margin::symmetric(12, 8)))
+            .show(ui, |ui| self.toolbar(ui));
+        egui::Panel::bottom("status_bar")
+            .frame(theme::bar_frame(egui::Margin::symmetric(12, 4)))
+            .show(ui, |ui| self.status_bar(ui));
         egui::Panel::left("connections")
             .resizable(true)
             .default_size(320.0)
+            .frame(theme::side_frame())
             .show(ui, |ui| self.connections(ui));
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Traffic, "Traffic");
-                ui.selectable_value(&mut self.tab, Tab::Network, "Network");
-                if self.net.config().enabled || self.net.stall_remaining().is_some() {
-                    ui.label(RichText::new("impaired").small().color(FAULT_COLOR));
-                }
-                ui.selectable_value(&mut self.tab, Tab::Rules, "Message rules");
-                let active = self.rules.iter().filter(|r| r.enabled).count();
-                if active > 0 {
-                    ui.label(
-                        RichText::new(format!("{active} on"))
-                            .small()
-                            .color(FAULT_COLOR),
-                    );
-                }
-                ui.selectable_value(&mut self.tab, Tab::Protobuf, "Decoders");
-                let types = self.proto.edited().schemas.types().len();
-                if types > 0 {
-                    ui.label(RichText::new(format!("{types} types")).small().weak());
+        egui::CentralPanel::default()
+            .frame(theme::central_frame())
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().button_padding = egui::vec2(14.0, 6.0);
+                    ui.selectable_value(&mut self.tab, Tab::Traffic, "Traffic");
+                    ui.selectable_value(&mut self.tab, Tab::Network, "Network");
+                    if self.net.config().enabled || self.net.stall_remaining().is_some() {
+                        ui.label(RichText::new("impaired").small().color(FAULT_COLOR));
+                    }
+                    ui.selectable_value(&mut self.tab, Tab::Rules, "Message rules");
+                    let active = self.rules.iter().filter(|r| r.enabled).count();
+                    if active > 0 {
+                        ui.label(
+                            RichText::new(format!("{active} on"))
+                                .small()
+                                .color(FAULT_COLOR),
+                        );
+                    }
+                    ui.selectable_value(&mut self.tab, Tab::Protobuf, "Decoders");
+                    let types = self.proto.edited().schemas.types().len();
+                    if types > 0 {
+                        ui.label(RichText::new(format!("{types} types")).small().weak());
+                    }
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+                match self.tab {
+                    Tab::Traffic => self.traffic(ui),
+                    Tab::Network => self.network(ui),
+                    Tab::Rules => self.rules_tab(ui),
+                    Tab::Protobuf => self.protobuf_tab(ui),
                 }
             });
-            ui.separator();
-            match self.tab {
-                Tab::Traffic => self.traffic(ui),
-                Tab::Network => self.network(ui),
-                Tab::Rules => self.rules_tab(ui),
-                Tab::Protobuf => self.protobuf_tab(ui),
-            }
-        });
         // Capture events arrive on a channel; poll for them a few times a second.
         ui.ctx().request_repaint_after(Duration::from_millis(200));
     }
@@ -276,14 +294,24 @@ impl Gui {
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
-        ui.add_space(4.0);
         ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("WS Inspector")
+                    .size(16.0)
+                    .strong()
+                    .color(theme::TEXT),
+            );
+            ui.add_space(12.0);
             let idle = matches!(
                 self.browser,
                 BrowserState::Stopped | BrowserState::Failed(_)
             );
             if ui
-                .add_enabled(idle, egui::Button::new("Open browser"))
+                .add_enabled(
+                    idle,
+                    egui::Button::new(RichText::new("Open browser").color(Color32::WHITE))
+                        .fill(theme::ACCENT_FILL),
+                )
                 .on_hover_text(
                     "Starts a separate Chrome or Edge window whose WebSockets are captured",
                 )
@@ -300,20 +328,22 @@ impl Gui {
                 }
                 BrowserState::Failed(e) => (format!("Failed: {e}"), ERROR_COLOR),
             };
+            status_dot(ui, color);
             ui.label(RichText::new(text).color(color));
-            ui.separator();
-            if ui.button("Export JSON").clicked() {
-                self.export();
-            }
-            if ui.button("Clear log").clicked() {
-                self.store.clear();
-                self.conn = None;
-                self.selected_entry = None;
-                self.follow = true;
-                self.status = "Log cleared.".into();
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Clear log").clicked() {
+                    self.store.clear();
+                    self.cleared.clear();
+                    self.conn = None;
+                    self.selected_entry = None;
+                    self.follow = true;
+                    self.status = "Log cleared.".into();
+                }
+                if ui.button("Export JSON").clicked() {
+                    self.export();
+                }
+            });
         });
-        ui.add_space(4.0);
     }
 
     fn status_bar(&self, ui: &mut Ui) {
@@ -384,12 +414,43 @@ impl Gui {
     }
 
     fn connections(&mut self, ui: &mut Ui) {
-        self.follow_replacement();
-        ui.add_space(4.0);
+        // With closed sockets kept, the user may pick one on purpose; do not pull them away.
+        if !self.keep_closed {
+            self.follow_replacement();
+        }
         let conns = self.store.connections();
+        self.cleared
+            .retain(|&id| conns.get(id).is_some_and(|c| !Self::is_live(c.state)));
         let live = conns.iter().filter(|c| Self::is_live(c.state)).count();
-        ui.heading(format!("Live sockets ({live})"));
-        ui.weak("WebSockets open in the browser right now. Closed ones leave the list; their messages stay under All traffic.");
+        ui.label(
+            RichText::new(format!("Live sockets ({live})"))
+                .size(15.0)
+                .strong()
+                .color(theme::TEXT),
+        );
+        let closed: Vec<usize> = conns
+            .iter()
+            .filter(|c| {
+                !Self::is_live(c.state)
+                    && ((self.keep_closed && !self.cleared.contains(&c.id))
+                        || self.conn == Some(c.id))
+            })
+            .map(|c| c.id)
+            .collect();
+        let mut clear_closed = false;
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.keep_closed, "Keep disconnected sockets")
+                .on_hover_text("Unchecked: closed sockets leave the list. Their messages stay under All traffic either way.");
+            clear_closed = ui
+                .add_enabled(!closed.is_empty(), egui::Button::new("Clear disconnected"))
+                .on_hover_text("Removes closed sockets from the list. Their messages stay under All traffic.")
+                .clicked();
+        });
+        ui.weak(if self.keep_closed {
+            "WebSockets seen in the browser, including closed ones."
+        } else {
+            "WebSockets open in the browser right now. Closed ones leave the list; their messages stay under All traffic."
+        });
         ui.separator();
         let mut pick = None;
         let width = ui.available_width();
@@ -405,7 +466,11 @@ impl Gui {
                 // The selected socket stays visible after it closes, until another is picked.
                 let shown = conns
                     .iter()
-                    .filter(|c| Self::is_live(c.state) || self.conn == Some(c.id));
+                    .filter(|c| {
+                        Self::is_live(c.state)
+                            || (self.keep_closed && !self.cleared.contains(&c.id))
+                            || self.conn == Some(c.id)
+                    });
                 let mut any = false;
                 for c in shown {
                     any = true;
@@ -424,6 +489,7 @@ impl Gui {
                     };
                     ui.horizontal(|ui| {
                         ui.add_space(6.0);
+                        status_dot(ui, color);
                         ui.label(RichText::new(state).color(color).small());
                         if let Some(decoder) = self.proto.socket_decoder(c) {
                             ui.label(RichText::new(decoder).small().color(UP_COLOR));
@@ -447,6 +513,12 @@ impl Gui {
                     });
                 }
             });
+        if clear_closed {
+            if self.conn.is_some_and(|id| closed.contains(&id)) {
+                pick = Some(None);
+            }
+            self.cleared.extend(closed);
+        }
         if let Some(conn) = pick {
             self.conn = conn;
             self.selected_entry = None;
@@ -569,17 +641,19 @@ impl Gui {
                     if let Some(text) = proto.row_text(evicted + index as u64, entry, conn) {
                         cells.content = RichText::new(text).monospace();
                     }
+                    // Selectable labels sense clicks themselves and swallow the row's selection click.
                     row.col(|ui| {
-                        ui.label(format!("{:.3}", (entry.at - started) / 1000.0));
+                        let time = format!("{:.3}", (entry.at - started) / 1000.0);
+                        ui.add(egui::Label::new(time).selectable(false));
                     });
                     row.col(|ui| {
-                        ui.label(cells.direction);
+                        ui.add(egui::Label::new(cells.direction).selectable(false));
                     });
                     row.col(|ui| {
-                        ui.label(cells.size);
+                        ui.add(egui::Label::new(cells.size).selectable(false));
                     });
                     row.col(|ui| {
-                        ui.add(egui::Label::new(cells.content).truncate());
+                        ui.add(egui::Label::new(cells.content).selectable(false).truncate());
                     });
                     if row.response().clicked() {
                         clicked = Some(index);
@@ -637,8 +711,8 @@ impl Gui {
             entry.conn,
             entry.conn.and_then(|c| self.store.connections().get(c)),
         );
-        let (body, formatted) = if binary.is_some() {
-            (String::new(), false)
+        let (body, message_id, formatted) = if binary.is_some() {
+            (String::new(), None, false)
         } else {
             detail_text(entry)
         };
@@ -649,6 +723,9 @@ impl Gui {
             let mut info = format!("t={} s", self.seconds(Some(entry.at)));
             if let Some(d) = dir {
                 info.push_str(&format!(" · {}", d.label()));
+            }
+            if let Some(id) = &message_id {
+                info.push_str(&format!(" · message id {id}"));
             }
             if formatted {
                 info.push_str(" · JSON shown formatted");
@@ -1203,15 +1280,19 @@ impl eframe::App for Gui {
 
 /// A titled, framed block in the Network tab.
 fn section(ui: &mut Ui, title: &str, hint: &str, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::group(ui.style())
-        .inner_margin(12.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).heading().size(17.0));
-            ui.weak(hint);
-            ui.add_space(8.0);
-            add(ui);
-        });
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(title).size(16.0).strong().color(theme::TEXT));
+        ui.weak(hint);
+        ui.add_space(8.0);
+        add(ui);
+    });
+}
+
+/// A small filled circle that marks a state's colour next to its label.
+fn status_dot(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 4.0, color);
 }
 
 fn values_section(ui: &mut Ui, cfg: &mut NetConfig) {
@@ -1452,13 +1533,31 @@ fn hex_detail(bytes: &[u8]) -> String {
     text
 }
 
-fn detail_text(e: &LogEntry) -> (String, bool) {
+/// Splits a text frame like `6.{"code":0}` into its numeric message id and JSON body.
+fn split_message_id(text: &str) -> Option<(&str, &str)> {
+    let (id, rest) = text.split_once('.')?;
+    let is_json = matches!(rest.trim_start().as_bytes().first(), Some(b'{' | b'['));
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && is_json).then_some((id, rest))
+}
+
+fn pretty_json(text: &str) -> Option<String> {
+    match serde_json::from_str(text) {
+        Ok(value @ (Value::Object(_) | Value::Array(_))) => {
+            serde_json::to_string_pretty(&value).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Returns the body to show, the message id split off the front of the frame, and whether
+/// the body is formatted JSON.
+fn detail_text(e: &LogEntry) -> (String, Option<String>, bool) {
     match &e.kind {
         EntryKind::Frame {
             opcode, payload, ..
         } if *opcode == OPCODE_BINARY => match BASE64.decode(payload) {
-            Ok(bytes) => (hex_detail(&bytes), false),
-            Err(e) => (format!("invalid base64: {e}"), false),
+            Ok(bytes) => (hex_detail(&bytes), None, false),
+            Err(e) => (format!("invalid base64: {e}"), None, false),
         },
         EntryKind::Fault {
             rule,
@@ -1467,21 +1566,26 @@ fn detail_text(e: &LogEntry) -> (String, bool) {
             ..
         } => (
             format!("Rule #{rule} applied: {action}\n\n{preview}"),
+            None,
             false,
         ),
         _ => {
             let text = e.text();
-            if text.len() <= DETAIL_TEXT_LIMIT
-                && let Ok(value @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str(text)
-                && let Ok(pretty) = serde_json::to_string_pretty(&value)
-            {
-                return (pretty, true);
+            if text.len() <= DETAIL_TEXT_LIMIT {
+                if let Some(pretty) = pretty_json(text) {
+                    return (pretty, None, true);
+                }
+                if let Some((id, rest)) = split_message_id(text)
+                    && let Some(pretty) = pretty_json(rest)
+                {
+                    return (pretty, Some(id.to_string()), true);
+                }
             }
             let mut shown: String = text.chars().take(DETAIL_TEXT_LIMIT).collect();
             if shown.len() < text.len() {
                 shown.push_str("\n… truncated");
             }
-            (shown, false)
+            (shown, None, false)
         }
     }
 }

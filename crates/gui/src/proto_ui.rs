@@ -243,8 +243,7 @@ impl ProtoUi {
 
     /// Restores profiles, bindings and settings from `path`, and saves changes back to it.
     pub fn load_config(&mut self, path: PathBuf) {
-        let (mut registry, reports) =
-            DecoderRegistry::from_config(load_registry_config(&path));
+        let (mut registry, reports) = DecoderRegistry::from_config(load_registry_config(&path));
         self.notes = reports
             .iter()
             .flat_map(|(_, r)| r.problems.iter().cloned())
@@ -298,7 +297,6 @@ impl ProtoUi {
         self.rows.insert(key, text.clone());
         text
     }
-
 }
 
 impl Gui {

@@ -36,9 +36,7 @@ struct Args {
 fn split_proto_arg(arg: &str) -> (Option<&str>, PathBuf) {
     match arg.split_once('=') {
         Some((name, path))
-            if !name.trim().is_empty()
-                && !path.is_empty()
-                && !name.contains(['\\', '/', ':']) =>
+            if !name.trim().is_empty() && !path.is_empty() && !name.contains(['\\', '/', ':']) =>
         {
             (Some(name), PathBuf::from(path))
         }
@@ -73,6 +71,7 @@ fn main() -> Result<()> {
         "WS Inspector",
         options,
         Box::new(move |cc| {
+            wsi_gui::apply_theme(&cc.egui_ctx);
             if open {
                 gui.open_browser(&cc.egui_ctx);
             }

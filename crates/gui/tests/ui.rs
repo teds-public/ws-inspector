@@ -5,7 +5,7 @@ use eframe::egui;
 use egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::Node;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use tokio::runtime::Runtime;
 use wsi_browser::LaunchOptions;
 use wsi_core::{Action, Direction, Event};
@@ -83,6 +83,28 @@ fn every_tab_renders() {
     h.get_by_label("Add rule").click();
     h.run();
     h.get_by_label("Save rule");
+    h.state_mut().shutdown();
+}
+
+#[test]
+fn message_detail_splits_the_id_from_a_json_body() {
+    let rt = Runtime::new().unwrap();
+    let mut h = harness(&rt);
+    open_socket(h.state_mut(), "1", "ws://h/ws");
+    h.state_mut().apply(Event::Frame {
+        request_id: "1".into(),
+        dir: Direction::Down,
+        opcode: 1,
+        payload: r#"6.{"code":0,"timeZone":"+0800"}"#.into(),
+    });
+    h.run();
+    h.get_by_label_contains("message id 6");
+    h.get_by_value(
+        "{
+  \"code\": 0,
+  \"timeZone\": \"+0800\"
+}",
+    );
     h.state_mut().shutdown();
 }
 
@@ -210,6 +232,88 @@ fn closed_sockets_leave_the_list_and_selection_follows_the_reload() {
     h.run();
     assert!(h.query_by_label("ws://other/ws").is_none());
     h.get_by_label_contains("Live sockets (1)");
+    h.state_mut().shutdown();
+}
+
+#[test]
+fn keep_disconnected_sockets_holds_closed_ones_in_the_list() {
+    let rt = Runtime::new().unwrap();
+    let mut h = harness(&rt);
+    open_socket(h.state_mut(), "1", "ws://h/ws");
+    h.run();
+    h.get_by_label("Keep disconnected sockets").click();
+    h.run();
+
+    h.state_mut().apply(Event::Closed {
+        request_id: "1".into(),
+    });
+    open_socket(h.state_mut(), "2", "ws://h/ws");
+    h.run();
+    assert_eq!(h.query_all_by_label("ws://h/ws").count(), 2);
+    h.get_by_label_contains("Live sockets (1)");
+
+    // A closed socket stays selectable instead of jumping to its replacement.
+    h.query_all_by_label("ws://h/ws").next().unwrap().click();
+    h.run();
+    h.run();
+    assert_eq!(h.state().selected_connection(), Some(0));
+
+    h.get_by_label("Keep disconnected sockets").click();
+    h.run();
+    h.run();
+    assert_eq!(h.query_all_by_label("ws://h/ws").count(), 1);
+    assert_eq!(h.state().selected_connection(), Some(1));
+    h.state_mut().shutdown();
+}
+
+#[test]
+fn clear_disconnected_removes_closed_sockets_from_the_list() {
+    let rt = Runtime::new().unwrap();
+    let mut h = harness(&rt);
+    open_socket(h.state_mut(), "1", "ws://h/ws");
+    open_socket(h.state_mut(), "2", "ws://other/ws");
+    h.state_mut().apply(Event::Frame {
+        request_id: "1".into(),
+        dir: Direction::Up,
+        opcode: 1,
+        payload: "hi".into(),
+    });
+    h.run();
+    h.get_by_label("Keep disconnected sockets").click();
+    h.run();
+    assert!(
+        h.get_by_label("Clear disconnected")
+            .accesskit_node()
+            .is_disabled()
+    );
+
+    h.state_mut().apply(Event::Closed {
+        request_id: "1".into(),
+    });
+    h.run();
+    h.query_all_by_label("ws://h/ws").next().unwrap().click();
+    h.run();
+    assert_eq!(h.state().selected_connection(), Some(0));
+    assert!(
+        h.query_by_role_and_label(Role::Button, "ws://h/ws")
+            .is_some()
+    );
+
+    h.get_by_label("Clear disconnected").click();
+    h.run();
+    h.run();
+    assert!(
+        h.query_by_role_and_label(Role::Button, "ws://h/ws")
+            .is_none()
+    );
+    h.get_by_label("ws://other/ws");
+    assert_eq!(h.state().selected_connection(), None);
+    h.get_by_label_contains("All traffic (1 messages)");
+    assert!(
+        h.get_by_label("Clear disconnected")
+            .accesskit_node()
+            .is_disabled()
+    );
     h.state_mut().shutdown();
 }
 
@@ -390,7 +494,8 @@ fn decoders_tab_adds_a_profile_and_a_binding() {
     assert_eq!(h.state().decoders().profiles().len(), 2);
     let new_id = h.state().decoders().profiles()[1].id;
 
-    h.get_by_role_and_label(Role::TextInput, "Bind pattern").focus();
+    h.get_by_role_and_label(Role::TextInput, "Bind pattern")
+        .focus();
     h.get_by_role_and_label(Role::TextInput, "Bind pattern")
         .type_text("/game");
     h.run();
@@ -421,14 +526,16 @@ fn a_socket_can_pick_its_decoder_and_bind_its_url() {
     h.run();
     h.get_by_label_contains("[#1001 LoginRequest]");
 
-    h.get_by_role_and_label(Role::ComboBox, "Decode with").click();
+    h.get_by_role_and_label(Role::ComboBox, "Decode with")
+        .click();
     h.run();
     h.get_by_label("Nothing").click();
     h.run();
     assert!(h.query_by_label_contains("[#1001 LoginRequest]").is_none());
     assert!(h.query_all_by_label_contains("decoding off").count() >= 1);
 
-    h.get_by_role_and_label(Role::ComboBox, "Decode with").click();
+    h.get_by_role_and_label(Role::ComboBox, "Decode with")
+        .click();
     h.run();
     h.get_by_label("Auto").click();
     h.run();
@@ -456,7 +563,8 @@ fn profiles_and_bindings_survive_a_restart() {
     h.run();
     h.get_by_label("Add profile").click();
     h.run();
-    h.get_by_role_and_label(Role::TextInput, "Bind pattern").focus();
+    h.get_by_role_and_label(Role::TextInput, "Bind pattern")
+        .focus();
     h.get_by_role_and_label(Role::TextInput, "Bind pattern")
         .type_text("/game");
     h.run();
